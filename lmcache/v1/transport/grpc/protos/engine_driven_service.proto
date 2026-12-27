@@ -20,6 +20,8 @@ message GroupLayout {
   int64 kv_size = 6;
   int64 window_chunks = 7;
   bool recurrent = 8;
+  int64 tp_replicas = 10;
+  int64 dcp_shards = 11;
 }
 
 message RegisterKvCacheEngineDrivenContextRequest {

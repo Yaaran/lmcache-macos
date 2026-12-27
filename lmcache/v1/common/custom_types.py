@@ -331,6 +331,12 @@ class GroupLayout(msgspec.Struct):
             (Mamba/GDN/linear attention) rather than per-token attention KV.
         num_physical_slots: Physical slots stored per chunk, after windowing
             and slot compression.
+        tp_replicas: Consecutive kv ranks that hold identical copies of this
+            group and store it once (``EngineGroupInfo.tp_replicas``). ``1``
+            stores the group per rank, which is also what workers that
+            predate the field send.
+        dcp_shards: Token shards those ranks are split into
+            (``EngineGroupInfo.dcp_shards``). ``1`` without DCP.
     """
 
     num_layers: int
@@ -342,6 +348,8 @@ class GroupLayout(msgspec.Struct):
     kv_size: int = 0
     window_chunks: int = 0
     recurrent: bool = False
+    tp_replicas: int = 1
+    dcp_shards: int = 1
 
 
 class RegisterEngineDrivenContextPayload(msgspec.Struct):

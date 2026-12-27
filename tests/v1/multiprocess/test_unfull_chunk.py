@@ -964,3 +964,31 @@ def _assert_moved(
                 )
             untouched = [b for b in range(_NUM_BLOCKS) if b not in block_map]
             assert not decode[group][layer][:, untouched].any()
+
+
+def test_registration_without_replication_keeps_the_registered_one() -> None:
+    """A registrant that reports no group replication (an older worker, a
+    reader) does not reset what the writers registered."""
+    # First Party
+    from lmcache.v1.distributed.api import ShardReplicationDesc
+
+    registry = LayoutDescRegistry()
+    replicated = ShardReplicationDesc(group_tp_replicas=(4,), group_dcp_shards=(1,))
+
+    def register(desc: ShardReplicationDesc) -> None:
+        registry.register(
+            "m",
+            4,
+            LAYOUT,
+            chunk_size=256,
+            hash_algorithm="blake3",
+            group_layout_descs={0: LAYOUT},
+            shard_replication_desc=desc,
+        )
+
+    register(replicated)
+    register(ShardReplicationDesc())
+    assert registry.find_shard_replication_desc("m", 4) == replicated
+    other = ShardReplicationDesc(group_tp_replicas=(2,), group_dcp_shards=(1,))
+    register(other)
+    assert registry.find_shard_replication_desc("m", 4) == other

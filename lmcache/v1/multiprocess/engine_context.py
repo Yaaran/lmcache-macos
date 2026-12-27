@@ -9,6 +9,7 @@ import threading
 # First Party
 from lmcache.v1.common.attn_window import DEFAULT_ATTN_WINDOW_DESC, AttnWindowDesc
 from lmcache.v1.common.custom_types import IPCCacheServerKey
+from lmcache.v1.common.logging import init_logger
 from lmcache.v1.common.token_hasher import TokenHasher
 from lmcache.v1.distributed.api import (
     DEFAULT_SHARD_REPLICATION_DESC,
@@ -22,6 +23,8 @@ from lmcache.v1.distributed.storage_manager import StorageManager
 from lmcache.v1.mp_observability.event import EventType
 from lmcache.v1.mp_observability.event_bus import EventBus, get_event_bus
 from lmcache.v1.multiprocess.session import SessionManager
+
+logger = init_logger(__name__)
 
 
 class ShmPoolInfo(TypedDict):
@@ -221,7 +224,22 @@ class LayoutDescRegistry:
             entry.attn_desc = attn_desc
             entry.group_layout_descs = group_layout_descs
             entry.group_unfull_chunk_layout_descs = group_unfull_chunk_layout_descs
-            entry.shard_replication_desc = shard_replication_desc
+            if (
+                shard_replication_desc.num_object_groups
+                or not entry.shard_replication_desc.num_object_groups
+            ):
+                entry.shard_replication_desc = shard_replication_desc
+            else:
+                # A registrant that does not report replication (an older
+                # worker, or a reader built from a copy of the payload) must
+                # not reset it: lookups would fan out to ranks that store
+                # nothing and never hit.
+                logger.warning(
+                    "KV cache registration %r gives no group replication; "
+                    "keeping the registered one %s",
+                    key,
+                    entry.shard_replication_desc,
+                )
             entry.ref_count += 1
 
     def unregister(self, model_name: str, world_size: int) -> None:

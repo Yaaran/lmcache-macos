@@ -2,7 +2,7 @@
 """Engine-driven KV cache transfer operations for the MPCacheServer."""
 
 # Standard
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from typing import Any
 import threading
@@ -14,6 +14,7 @@ import torch
 # First Party
 from lmcache.v1.common.attn_window import AttnWindowDesc
 from lmcache.v1.common.custom_types import (
+    GroupLayout,
     IPCCacheServerKey,
     PrepareRetrieveResponse,
     PrepareStoreResponse,
@@ -28,7 +29,12 @@ from lmcache.v1.common.periodic_thread import (
 )
 from lmcache.v1.common.transfer_context import EngineDrivenContextMetadata
 from lmcache.v1.common.utils import _lmcache_nvtx_annotate
-from lmcache.v1.distributed.api import MemoryLayoutDesc, ObjectKey, get_request_tags
+from lmcache.v1.distributed.api import (
+    MemoryLayoutDesc,
+    ObjectKey,
+    ShardReplicationDesc,
+    get_request_tags,
+)
 from lmcache.v1.mp_observability.event import Event, EventType, next_transfer_key
 from lmcache.v1.multiprocess.engine_context import MPCacheServerContext, ShmPoolInfo
 from lmcache.v1.multiprocess.engine_module import (
@@ -49,6 +55,32 @@ from .server_transfer import (
 logger = init_logger(__name__)
 
 _TRANSFER_OBSERVATION_TIMEOUT_SECONDS = 120.0
+
+
+def _shard_replication_desc(
+    group_layouts: Sequence[GroupLayout],
+) -> ShardReplicationDesc:
+    """How a multi-group registration's object groups are spread over the kv ranks.
+
+    Args:
+        group_layouts: The registration's group layouts, one per object group.
+
+    Returns:
+        One entry per object group, or the empty default (every group stored
+        per rank) when no group is replicated. Without it a lookup would ask
+        for a replicated group's object under every rank, and only the first
+        of its ``tp_replicas`` ranks stores it.
+    """
+    replicas = tuple(max(gl.tp_replicas, 1) for gl in group_layouts)
+    if not any(r > 1 for r in replicas):
+        return ShardReplicationDesc()
+    return ShardReplicationDesc(
+        group_tp_replicas=replicas,
+        group_dcp_shards=tuple(
+            max(gl.dcp_shards, 1) if r > 1 else 1
+            for gl, r in zip(group_layouts, replicas, strict=True)
+        ),
+    )
 
 
 @dataclass
@@ -515,6 +547,9 @@ class EngineDrivenTransferModule(DiscoverableModule, InstanceLivenessTarget):
                 self._ctx.hash_algorithm_name,
                 attn_desc=attn_desc,
                 group_layout_descs=dict(enumerate(group_layouts)),
+                shard_replication_desc=_shard_replication_desc(
+                    payload.group_layouts
+                ),
             )
         else:
             self._ctx.layout_desc_registry.register(

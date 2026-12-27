@@ -1536,3 +1536,66 @@ def test_inline_retrieve_misses_when_chunk_does_not_fit_workers_layout(
     )
     assert ret.success is False
     assert sm.finished_reads == obj_keys
+
+
+def _layout(tp_replicas: int = 1, dcp_shards: int = 1) -> GroupLayout:
+    return GroupLayout(
+        num_layers=1,
+        hidden_dim_size=8,
+        dtype_str="uint8",
+        tokens_per_block=4,
+        num_physical_slots=8,
+        tp_replicas=tp_replicas,
+        dcp_shards=dcp_shards,
+    )
+
+
+def test_registration_of_replicated_groups_gives_their_replication() -> None:
+    """A group that consecutive ranks hold identically is stored by the first
+    of them only, so the server must key lookups and retrieves by that rank."""
+    # First Party
+    from lmcache.v1.distributed.api import ShardReplicationDesc
+    from lmcache.v1.multiprocess.modules.engine_driven_transfer import (
+        _shard_replication_desc,
+    )
+
+    assert _shard_replication_desc([_layout(), _layout()]) == ShardReplicationDesc()
+    assert _shard_replication_desc(
+        [_layout(4), _layout(), _layout(4, 2)]
+    ) == ShardReplicationDesc(group_tp_replicas=(4, 1, 4), group_dcp_shards=(1, 1, 2))
+
+
+def test_lookup_of_a_replicated_group_asks_for_the_storing_rank_only() -> None:
+    # First Party
+    from lmcache.v1.common.custom_types import IPCCacheServerKey
+    from lmcache.v1.distributed.api import ipc_key_to_object_keys
+    from lmcache.v1.multiprocess.modules.engine_driven_transfer import (
+        _shard_replication_desc,
+    )
+
+    desc = _shard_replication_desc([_layout(4), _layout(4)])
+    lookup = IPCCacheServerKey(
+        model_name="m",
+        world_size=4,
+        worker_id=None,
+        token_bytes=b"",
+        start=0,
+        end=8,
+        request_id="r",
+    )
+    per_group = ipc_key_to_object_keys(lookup, [b"h0", b"h1"], [0, 1], desc)
+    rank0 = ObjectKey.ComputeKVRank(
+        world_size=4, global_rank=0, local_world_size=4, local_rank=0
+    )
+    assert [[k.kv_rank for k in keys] for keys in per_group] == [[rank0] * 2] * 2
+    # A reader rank resolves to the same objects.
+    reader = IPCCacheServerKey(
+        model_name="m",
+        world_size=4,
+        worker_id=3,
+        token_bytes=b"",
+        start=0,
+        end=8,
+        request_id="r",
+    )
+    assert ipc_key_to_object_keys(reader, [b"h0", b"h1"], [0, 1], desc) == per_group

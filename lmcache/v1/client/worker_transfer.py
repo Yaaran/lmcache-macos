@@ -1040,6 +1040,8 @@ class EngineDrivenTransferContext(TransferContext):
                         window_chunks=max(window_chunks, 0),
                         recurrent=kernel_group.recurrent_state,
                         num_physical_slots=window_slots,
+                        tp_replicas=engine_group_infos[gid].tp_replicas,
+                        dcp_shards=engine_group_infos[gid].dcp_shards,
                     )
                 )
                 group_states.append(
