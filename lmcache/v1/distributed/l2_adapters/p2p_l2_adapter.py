@@ -316,8 +316,10 @@ class PeerL2AdapterBase(L2AdapterInterface):
             if self._stores_need_polling():
                 polled_events.append(self._store_efd)
             for event in polled_events:
-                notifier.register_fd(event.fileno())
-                resources.callback(_unregister_from_notifier, event.fileno())
+                # The notifier writes to the fd: for a pipe-based event that
+                # is the write end, not the read end fileno() returns.
+                notifier.register_fd(event.notify_fileno())
+                resources.callback(_unregister_from_notifier, event.notify_fileno())
             self._register_peer_region()
             self._resources = resources.pop_all()
 

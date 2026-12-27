@@ -172,7 +172,15 @@ class NixlTransferChannelClient(TransferChannelClient):
                 raise KeyError(f"Unknown transfer task id: {task_id}")
             handle, remote_addresses = self._tasks[task_id]
 
-        status = self._ctx.agent.check_xfer_state(handle)
+        try:
+            status = self._ctx.agent.check_xfer_state(handle)
+        except Exception as error:
+            # The bindings raise for a failed transfer (for example
+            # NIXL_ERR_REMOTE_DISCONNECT when the peer died) instead of
+            # returning "ERR". It is terminal: report it as a failure, or the
+            # caller polls this task forever.
+            logger.warning("Transfer task %d failed: %s", task_id, error)
+            status = "ERR"
         if status == "PROC":
             return TransferChannelTransferResult(finished=False, succeeded_mask=[])
 
@@ -495,8 +503,22 @@ class NixlTransferChannelContext(TransferChannelContext):
         mem_type, dev_id = ("cpu", 0) if device_id is None else ("VRAM", device_id)
         reg_descs = self.agent.get_reg_descs([(ptr, size, dev_id, "")], mem_type)
         self.agent.register_memory(reg_descs)
+        # L1's size comes from --l1-size-gb and need not be a multiple of the
+        # alignment (1.2 GiB with 64 KiB blocks is not). A descriptor for the
+        # partial block at the end would reach past the registered region and
+        # make prep_xfer_dlist fail with NIXL_ERR_NOT_FOUND, so only whole
+        # blocks are described; no aligned object can live in the remainder.
+        whole = size - size % self._align
+        if whole != size:
+            logger.warning(
+                "Region of %d bytes is not a multiple of the %d-byte alignment; "
+                "the last %d bytes are not used for transfers",
+                size,
+                self._align,
+                size - whole,
+            )
         xfer_list = [
-            (addr, self._align, dev_id) for addr in range(ptr, ptr + size, self._align)
+            (addr, self._align, dev_id) for addr in range(ptr, ptr + whole, self._align)
         ]
         xfer_descs = self.agent.get_xfer_descs(xfer_list, mem_type)
         region = next(self._region_ids)

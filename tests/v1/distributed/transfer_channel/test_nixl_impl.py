@@ -427,3 +427,19 @@ def test_region_size_must_be_multiple_of_alignment(shared_contexts):
     ctx_a, buf_a, _, _ = shared_contexts
     with pytest.raises(ValueError):
         ctx_a.register_memory_region(buf_a.data_ptr(), _ALIGN + 1)
+
+
+def test_l1_size_not_a_multiple_of_the_alignment_is_usable():
+    """An L1 buffer whose size is not a whole number of alignment blocks (as
+    ``--l1-size-gb 1.2`` gives with 64 KiB blocks) still yields a context: the
+    partial block at the end is left out of the transfer descriptors instead of
+    failing the whole registration with NIXL_ERR_NOT_FOUND."""
+    size = 16 * _ALIGN + _ALIGN // 2
+    buf = torch.zeros(size, dtype=torch.uint8)
+    desc = L1MemoryDesc(ptr=buf.data_ptr(), size=buf.numel(), align_bytes=_ALIGN)
+    url = _next_url()
+    ctx = NixlTransferChannelContext(desc, listen_url=url, advertise_url=url)
+    try:
+        assert ctx.default_region in ctx.local_handles
+    finally:
+        ctx.close()

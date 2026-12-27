@@ -7,6 +7,7 @@ Tests for P2PController lookup jobs, locks, discovery and adapter lifecycle.
 from unittest.mock import MagicMock
 
 # Third Party
+import dataclasses
 import httpx
 import pytest
 import torch
@@ -115,6 +116,31 @@ def test_lookup_and_lock_submits_l1_only_and_returns_task_id():
     assert spec.fetching_policy == "full"
     # A second call gets a distinct id.
     assert controller.p2p_lookup_and_lock(keys, group_layout_descs) == 1
+
+
+def test_lookup_and_lock_with_serve_local_l2_allows_local_adapters_only():
+    """With serve_local_l2 a peer lookup may load from L2 media on this
+    host, and from nothing remote (so never from another peer)."""
+    ctx = MagicMock()
+    controller = P2PController(
+        ctx,
+        P2PConfig(serve_local_l2=True),
+        CoordinatorConfig(),
+        instance_id="self",
+    )
+    ctx.storage_manager.submit_prefetch_task.return_value = MagicMock(
+        total_requested_keys=1
+    )
+
+    controller.p2p_lookup_and_lock([_make_key(0)], {0: _make_layout_desc()})
+
+    (spec,), _kwargs = ctx.storage_manager.submit_prefetch_task.call_args
+    allowed = spec.allowed_l2_memory_tags
+    assert MemoryTags(MemorySegment.STORAGE, MemoryResidency.LOCAL) in allowed
+    assert all(tags.residency is MemoryResidency.LOCAL for tags in allowed)
+    assert spec.allowed_l1_memory_tags == frozenset(
+        {MemoryTags(MemorySegment.DRAM, MemoryResidency.LOCAL)}
+    )
 
 
 def test_lookup_and_lock_groups_keys_per_object_group():
@@ -506,6 +532,26 @@ def _peer(
     )
 
 
+def test_reconcile_replaces_adapter_of_restarted_peer() -> None:
+    """A new instance id at a known transfer URL replaces the old adapter at
+    once: the old one shares the per-URL transfer channel client."""
+    controller, ctx = _make_controller()
+    ctx.storage_manager.add_l2_adapter.side_effect = [3, 4]
+    controller._apply_state(_P2PState.REGISTERED, {"run1": _peer("run1")})
+
+    controller._apply_state(
+        _P2PState.REGISTERED, {"run2": _peer("run2", mq_port=6666)}
+    )
+
+    ctx.storage_manager.delete_l2_adapter.assert_called_once_with(3)
+    assert controller.report_status()["p2p_peers"] == ["run2"]
+    # Removed before the replacement was added.
+    names = [c[0] for c in ctx.storage_manager.method_calls]
+    assert names.index("delete_l2_adapter") < len(names) - 1 - names[::-1].index(
+        "add_l2_adapter"
+    )
+
+
 def test_reconcile_adds_new_peer() -> None:
     """A newly discovered peer gets one P2P L2 adapter with the right urls."""
     controller, ctx = _make_controller()
@@ -537,6 +583,32 @@ def test_new_peer_adapter_follows_the_p2p_write_settings():
     assert config.write_enabled is True
     assert config.store_timeout_s == 12.0
     assert config.write_l1_usage_threshold == 0.5
+
+
+def test_write_peers_limits_which_peers_receive_stores():
+    """Only a peer named in ``write_peers`` gets a write-enabled adapter."""
+    ctx = MagicMock()
+    allowed = _peer("peerA")
+    controller = P2PController(
+        ctx,
+        P2PConfig(enable_write=True, write_peers=(allowed.p2p_advertised_url,)),
+        CoordinatorConfig(),
+        instance_id="self",
+    )
+    other = dataclasses.replace(
+        _peer("peerB"), p2p_advertised_url="other-host:9", ip="10.0.0.3"
+    )
+
+    controller._apply_state(
+        _P2PState.REGISTERED, {"peerA": allowed, "peerB": other}
+    )
+
+    configs = {
+        c.args[0].peer_transfer_channel_server_url: c.args[0]
+        for c in ctx.storage_manager.add_l2_adapter.call_args_list
+    }
+    assert configs[allowed.p2p_advertised_url].write_enabled is True
+    assert configs["other-host:9"].write_enabled is False
 
 
 def test_peer_adapter_does_not_write_by_default():
@@ -723,6 +795,43 @@ def test_poll_cycle_unexpected_error_does_not_crash():
     summary = controller._poll_cycle()  # must not raise
     assert summary.success is True
     assert controller.report_status()["p2p_state"] == _P2PState.UNREGISTERED.value
+
+
+def test_poll_cycle_skips_stale_registration_of_this_server():
+    """After a restart the coordinator may still list the previous run under
+    the same transfer URL; it must not become a peer."""
+    controller, ctx = _make_controller()
+    client = _enable_polling(controller, advertise_url="me:1")
+    client.get.return_value = _instances_response(
+        [_entry("self", "me:1"), _entry("previous-run", "me:1")]
+    )
+
+    controller._poll_cycle()
+
+    ctx.storage_manager.add_l2_adapter.assert_not_called()
+    assert controller.report_status()["p2p_peers"] == []
+
+
+def test_poll_cycle_keeps_only_the_latest_registration_per_url():
+    """A restarted peer is listed twice until its old run times out; the
+    adapter must follow the newer registration at once."""
+    controller, ctx = _make_controller()
+    ctx.storage_manager.add_l2_adapter.side_effect = [3, 4]
+    client = _enable_polling(controller, advertise_url="me:1")
+    old = {**_entry("run1", "tc:1"), "registration_time": 100.0}
+    new = {**_entry("run2", "tc:1", mq_port=6666), "registration_time": 200.0}
+
+    client.get.return_value = _instances_response([_entry("self", "me:1"), old])
+    controller._poll_cycle()
+    assert controller.report_status()["p2p_peers"] == ["run1"]
+
+    client.get.return_value = _instances_response(
+        [_entry("self", "me:1"), old, new]
+    )
+    controller._poll_cycle()
+
+    ctx.storage_manager.delete_l2_adapter.assert_called_once_with(3)
+    assert controller.report_status()["p2p_peers"] == ["run2"]
 
 
 def test_poll_cycle_skips_peer_without_p2p_url():

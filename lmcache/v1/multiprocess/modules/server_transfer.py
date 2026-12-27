@@ -6,6 +6,7 @@ from _thread import LockType
 from collections.abc import Callable, Sequence
 from typing import TYPE_CHECKING, Any
 import abc
+import math
 
 # Third Party
 import torch
@@ -32,6 +33,7 @@ from lmcache.v1.transport.tensor_wire import (
 
 if TYPE_CHECKING:
     # First Party
+    from lmcache.v1.common.api import MemoryLayoutDesc
     from lmcache.v1.distributed.storage_manager import StorageManager
 
 TransferKey = tuple[int, IPCCacheServerKey, tuple[tuple[str, str], ...]]
@@ -159,6 +161,7 @@ class TransferStrategy(abc.ABC):
         resolve_obj_keys: Callable[[IPCCacheServerKey], list[ObjectKey]],
         group_keys: "list[list[ObjectKey]] | None" = None,
         group_first_chunk: "Sequence[int]" = (),
+        context: "EngineDrivenContextMetadata | None" = None,
     ) -> PrepareRetrieveResponse:
         """Prepare source resources for a retrieve request.
 
@@ -403,6 +406,7 @@ class InlineTransferStrategy(TransferStrategy):
         resolve_obj_keys: Callable[[IPCCacheServerKey], list[ObjectKey]],
         group_keys: "list[list[ObjectKey]] | None" = None,
         group_first_chunk: "Sequence[int]" = (),
+        context: "EngineDrivenContextMetadata | None" = None,
     ) -> PrepareRetrieveResponse:
         """Read prefetched objects and return a typed inline tensor payload.
 
@@ -420,11 +424,24 @@ class InlineTransferStrategy(TransferStrategy):
             else None
         )
 
+        # The worker validates every inline tensor against the layout it
+        # registered. A chunk may have been written by another engine with an
+        # equivalent layout of a different rank (an lmcache-driven CUDA worker
+        # stores ``[1, NL, T, H]`` where an engine-driven worker registers
+        # ``[NL, T, H]``), so each chunk is served in the requester's layout.
+        layouts: "list[MemoryLayoutDesc | None]" = [None] * len(group_keys)
+        if context is not None:
+            if grouped and context.group_layouts is not None:
+                if len(context.group_layouts) == len(group_keys):
+                    layouts = list(context.group_layouts)
+            elif not grouped:
+                layouts = [context.layout_desc]
+
         group_chunks: list[list[torch.Tensor]] = []
         gid = -1
         try:
             for gid, g_keys in enumerate(group_keys):
-                chunks = self._read_group(g_keys, owners)
+                chunks = self._read_group(g_keys, owners, layouts[gid])
                 if chunks is None:
                     return PrepareRetrieveResponse(success=False, data=b"", context={})
                 group_chunks.append(chunks)
@@ -449,12 +466,24 @@ class InlineTransferStrategy(TransferStrategy):
         return PrepareRetrieveResponse(success=True, data=data, context={})
 
     def _read_group(
-        self, g_keys: list[ObjectKey], owners: "dict[ObjectKey, int] | None"
+        self,
+        g_keys: list[ObjectKey],
+        owners: "dict[ObjectKey, int] | None",
+        layout: "MemoryLayoutDesc | None" = None,
     ) -> list[torch.Tensor] | None:
         """Copy one group's prefetched chunks and release their read locks.
 
+        Args:
+            g_keys: The group's object keys.
+            owners: L1 read owners of the keys, if tracked.
+            layout: The requesting worker's registered layout for this group.
+                A stored chunk of the same dtype and element count is returned
+                in that shape; any other chunk makes the group a miss, because
+                the worker could not interpret its bytes.
+
         Returns:
-            The chunks, or None if any of them is missing.
+            The chunks, or None if any of them is missing or does not fit
+            ``layout``.
         """
         if not g_keys:
             return []
@@ -471,7 +500,22 @@ class InlineTransferStrategy(TransferStrategy):
                 for memory_obj in maybe_memory_objs:
                     if memory_obj.tensor is None:
                         return None
-                    chunks.append(memory_obj.tensor.cpu().clone())
+                    chunk = memory_obj.tensor.cpu().clone()
+                    if layout is not None and layout.shapes:
+                        shape, dtype = layout.shapes[0], layout.dtypes[0]
+                        if chunk.dtype != dtype or chunk.numel() != math.prod(shape):
+                            logger.error(
+                                "Stored chunk %s %s does not fit the worker's "
+                                "registered layout %s %s; treating as a miss",
+                                tuple(chunk.shape),
+                                chunk.dtype,
+                                tuple(shape),
+                                dtype,
+                            )
+                            return None
+                        if chunk.shape != shape:
+                            chunk = chunk.reshape(shape)
+                    chunks.append(chunk)
                 return chunks
         finally:
             if prefetched_keys:
@@ -654,6 +698,7 @@ class ShmTransferStrategy(TransferStrategy):
         resolve_obj_keys: Callable[[IPCCacheServerKey], list[ObjectKey]],
         group_keys: "list[list[ObjectKey]] | None" = None,
         group_first_chunk: "Sequence[int]" = (),
+        context: "EngineDrivenContextMetadata | None" = None,
     ) -> PrepareRetrieveResponse:
         """Read SHM objects and return slot descriptors for worker access.
 

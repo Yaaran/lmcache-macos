@@ -55,6 +55,7 @@ from lmcache.v1.multiprocess.modules.server_transfer import (
 from lmcache.v1.multiprocess.transport.server_factory import create_request_server
 from lmcache.v1.transport.tensor_wire import (
     decode_grouped_tensors,
+    decode_tensors,
     encode_grouped_tensors,
     encode_tensors,
 )
@@ -1459,3 +1460,79 @@ def test_strategies_report_windowed_retrieve_chunk_positions(transport) -> None:
     else:
         assert response.context["group_ids"] == [0, 0, 0, 1]
         assert response.context["chunk_indices"] == [0, 1, 2, 2]
+
+
+def _flat_metadata(shape: tuple[int, ...], dtype: torch.dtype = torch.float32):
+    layout = MemoryLayoutDesc(shapes=[torch.Size(shape)], dtypes=[dtype])
+    return EngineDrivenContextMetadata(layout_desc=layout, block_size=4, use_mla=True)
+
+
+def test_inline_retrieve_serves_chunk_in_requesting_workers_layout() -> None:
+    """A chunk stored with a leading singleton dimension (the layout an
+    lmcache-driven CUDA worker stores) is served to an engine-driven worker in
+    the rank-3 layout that worker registered, so its inline decode accepts it."""
+    stored_shape, worker_shape = (1, 2, 8, 16), (2, 8, 16)
+    sm = _FakeStorageManager({0: stored_shape})
+    strategy = InlineTransferStrategy(sm)  # type: ignore[arg-type]
+    key = IPCCacheServerKey.from_token_ids(
+        "m", 1, 0, [1] * 8, start=0, end=8, request_id="req-inline-layout"
+    )
+    obj_keys = [_obj_key(1, 0)]
+    chunk = torch.arange(2 * 8 * 16, dtype=torch.float32).reshape(stored_shape)
+    assert strategy.commit_store(
+        key=key,
+        instance_id=7,
+        cpu_data=encode_tensors([chunk]),
+        context=_flat_metadata(stored_shape),
+        resolve_obj_keys=lambda _k: obj_keys,
+    )
+
+    ret = strategy.prepare_retrieve(
+        key=key,
+        instance_id=8,
+        resolve_obj_keys=lambda _k: obj_keys,
+        context=_flat_metadata(worker_shape),
+    )
+    assert ret.success is True
+    (served,) = decode_tensors(
+        ret.data,
+        expected_shape=torch.Size(worker_shape),
+        expected_dtype=torch.float32,
+        expected_count=1,
+    )
+    assert torch.equal(served, chunk.reshape(worker_shape))
+
+
+@pytest.mark.parametrize(
+    "worker_shape, worker_dtype",
+    [((2, 8, 8), torch.float32), ((2, 8, 16), torch.float16)],
+)
+def test_inline_retrieve_misses_when_chunk_does_not_fit_workers_layout(
+    worker_shape: tuple[int, ...], worker_dtype: torch.dtype
+) -> None:
+    """A stored chunk with another element count or dtype than the requesting
+    worker registered is a miss with its read lock released, not bytes the
+    worker would misread."""
+    stored_shape = (1, 2, 8, 16)
+    sm = _FakeStorageManager({0: stored_shape})
+    strategy = InlineTransferStrategy(sm)  # type: ignore[arg-type]
+    key = IPCCacheServerKey.from_token_ids(
+        "m", 1, 0, [1] * 8, start=0, end=8, request_id="req-inline-misfit"
+    )
+    obj_keys = [_obj_key(1, 0)]
+    assert strategy.commit_store(
+        key=key,
+        instance_id=7,
+        cpu_data=encode_tensors([torch.zeros(stored_shape)]),
+        context=_flat_metadata(stored_shape),
+        resolve_obj_keys=lambda _k: obj_keys,
+    )
+
+    ret = strategy.prepare_retrieve(
+        key=key,
+        instance_id=8,
+        resolve_obj_keys=lambda _k: obj_keys,
+        context=_flat_metadata(worker_shape, worker_dtype),
+    )
+    assert ret.success is False
+    assert sm.finished_reads == obj_keys

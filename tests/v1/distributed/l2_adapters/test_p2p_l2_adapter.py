@@ -293,6 +293,7 @@ def test_failed_region_registration_releases_rpc_resources() -> None:
     events = [MagicMock() for _ in range(3)]
     for fd, event in enumerate(events):
         event.fileno.return_value = fd
+        event.notify_fileno.return_value = fd
     notifier = MagicMock()
     context = MagicMock()
     context.get_transfer_channel_client.side_effect = RuntimeError(
@@ -452,16 +453,19 @@ def test_event_fds_are_distinct_and_registered(write_enabled: bool):
             adapter.get_load_event_fd(),
         }
         assert len(fds) == 3
+        # The notifier pulses the write side, which is the same fd as the
+        # read side only where the platform has eventfd.
+        store_notify_fd = adapter._store_efd.notify_fileno()
         registered = {c.args[0] for c in notifier.register_fd.call_args_list}
-        assert adapter.get_lookup_and_lock_event_fd() in registered
-        assert adapter.get_load_event_fd() in registered
+        assert adapter._lookup_efd.notify_fileno() in registered
+        assert adapter._load_efd.notify_fileno() in registered
         # The store fd is pulsed only when stores reach the peer and are
         # therefore completed by polling.
-        assert (store_fd in registered) is write_enabled
+        assert (store_notify_fd in registered) is write_enabled
 
         adapter.close()
         unregistered = {c.args[0] for c in notifier.unregister_fd.call_args_list}
-        assert (store_fd in unregistered) is write_enabled
+        assert (store_notify_fd in unregistered) is write_enabled
 
 
 def test_memory_tags_are_remote_dram():
@@ -1083,8 +1087,8 @@ def test_report_status():
 
 def test_close_unregisters_fds_and_closes_client():
     with _adapter() as (adapter, req_client, tc_ctx, _tc, notifier):
-        lookup_fd = adapter.get_lookup_and_lock_event_fd()
-        load_fd = adapter.get_load_event_fd()
+        lookup_fd = adapter._lookup_efd.notify_fileno()
+        load_fd = adapter._load_efd.notify_fileno()
         adapter.close()
         unregistered = {c.args[0] for c in notifier.unregister_fd.call_args_list}
         assert lookup_fd in unregistered

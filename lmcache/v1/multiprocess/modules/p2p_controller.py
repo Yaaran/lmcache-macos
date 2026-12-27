@@ -59,6 +59,12 @@ _MAX_MISSES = 3
 
 # The L1 registered with the transfer channel: the one peers read and write.
 _P2P_L1_TAGS = MemoryTags(segment=MemorySegment.DRAM, residency=MemoryResidency.LOCAL)
+# Every L2 medium on this host: what a peer lookup may load from when
+# serve_local_l2 is set. Peer adapters are REMOTE and so never included.
+_LOCAL_L2_TAGS = frozenset(
+    MemoryTags(segment=segment, residency=MemoryResidency.LOCAL)
+    for segment in MemorySegment
+)
 
 # L1 writer tag of objects a peer writes into this instance.
 _P2P_WRITE_TAG = "p2p"
@@ -136,6 +142,7 @@ class _PeerInstance:
     ip: str
     p2p_advertised_url: str
     mq_port: int
+    registration_time: float = 0.0
 
 
 @dataclass
@@ -337,15 +344,21 @@ class P2PController(DiscoverableModule):
 
         key_groups = _group_keys_by_object_group(keys, group_layout_descs)
         if key_groups:
-            # NOTE: only objects already resident in the local DRAM L1 (the L1
+            # NOTE: only objects resident in the local DRAM L1 (the L1
             # registered with the transfer channel) are locked, from no other
-            # L1 and no L2; "full" keeps every resident key, gaps allowed.
+            # L1; "full" keeps every resident key, gaps allowed. L2 is not
+            # consulted unless serve_local_l2 is set, and then only adapters
+            # whose bytes are on this host: never another peer.
             handle = self._ctx.storage_manager.submit_prefetch_task(
                 PrefetchTaskSpec(
                     key_groups=key_groups,
                     fetching_policy="full",
                     allowed_l1_memory_tags=frozenset({_P2P_L1_TAGS}),
-                    allowed_l2_memory_tags=frozenset(),
+                    allowed_l2_memory_tags=(
+                        _LOCAL_L2_TAGS
+                        if self._p2p_config.serve_local_l2
+                        else frozenset()
+                    ),
                 ),
                 external_request_id=f"p2p-{task_id}",
             )
@@ -634,10 +647,22 @@ class P2PController(DiscoverableModule):
             inst.instance_id: inst
             for inst in instances
             if inst.instance_id != self._instance_id
+            # A stale registration of this server's previous run (same
+            # transfer URL, old instance id) is not a peer: connecting to it
+            # is connecting to ourselves.
+            and inst.p2p_advertised_url != self._p2p_config.advertise_url
             and inst.p2p_advertised_url
             and inst.ip
             and inst.mq_port
         }
+        # Two instances at one transfer URL are one peer restarted while the
+        # coordinator still lists its previous run: only the latest is real.
+        latest: dict[str, _PeerInstance] = {}
+        for inst in upstream.values():
+            seen = latest.get(inst.p2p_advertised_url)
+            if seen is None or inst.registration_time > seen.registration_time:
+                latest[inst.p2p_advertised_url] = inst
+        upstream = {inst.instance_id: inst for inst in latest.values()}
         return self._apply_state(_P2PState.REGISTERED, upstream)
 
     def _fetch_instances(self) -> list[_PeerInstance]:
@@ -667,6 +692,7 @@ class P2PController(DiscoverableModule):
                     ip=raw.get("ip", ""),
                     p2p_advertised_url=raw.get("p2p_advertised_url", ""),
                     mq_port=int(raw.get("mq_port", 0) or 0),
+                    registration_time=float(raw.get("registration_time", 0) or 0),
                 )
             )
         return instances
@@ -726,6 +752,17 @@ class P2PController(DiscoverableModule):
         for peer_id, inst in upstream.items():
             current = self._adapters.get(peer_id)
             if current is None:
+                # A new instance id at a known transfer URL is that peer
+                # restarted. Its previous adapter (and the transfer channel
+                # client, which is kept per URL) points at the dead process:
+                # drop it now instead of waiting for it to miss enough polls.
+                for stale_id, adapter in list(self._adapters.items()):
+                    if (
+                        stale_id not in upstream
+                        and adapter.p2p_advertised_url == inst.p2p_advertised_url
+                    ):
+                        self._remove_adapter(stale_id)
+                        removed += 1
                 if self._add_adapter(inst):
                     added += 1
             elif self._peer_changed(current, inst):
@@ -780,7 +817,11 @@ class P2PController(DiscoverableModule):
             peer_transfer_channel_server_url=inst.p2p_advertised_url,
             lookup_timeout_s=self._p2p_config.lookup_timeout,
             load_timeout_s=self._p2p_config.load_timeout,
-            write_enabled=self._p2p_config.enable_write,
+            write_enabled=self._p2p_config.enable_write
+            and (
+                not self._p2p_config.write_peers
+                or inst.p2p_advertised_url in self._p2p_config.write_peers
+            ),
             store_timeout_s=self._p2p_config.store_timeout,
             write_l1_usage_threshold=self._p2p_config.write_l1_usage_threshold,
         )

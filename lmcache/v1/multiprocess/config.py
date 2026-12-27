@@ -264,6 +264,14 @@ class P2PConfig:
     enable_write: bool = False
     """Store objects into peers' L1. Enable it on only one side of a pair."""
 
+    write_peers: tuple[str, ...] = ()
+    """Advertised transfer-channel ``host:port`` of the peers that may receive
+    stores. Empty allows every discovered peer."""
+
+    serve_local_l2: bool = False
+    """Answer peers' lookups from this server's local L2 adapters too, loading
+    the objects into the DRAM L1 first."""
+
     store_timeout: float = 30.0
     """Seconds before a store into a peer counts as a failure."""
 
@@ -801,6 +809,23 @@ def add_p2p_args(
         "or --l2-prefetch-policy is set.",
     )
     group.add_argument(
+        "--p2p-write-peers",
+        type=str,
+        default="",
+        help="Comma-separated --p2p-advertise-url values of the peers that "
+        "may receive stores when --enable-p2p-write is set. Other peers are "
+        "still used for lookups and loads. Default is every discovered peer.",
+    )
+    group.add_argument(
+        "--p2p-serve-local-l2",
+        action="store_true",
+        help="Answer peers' lookups from this server's local L2 adapters as "
+        "well as its DRAM L1: a hit is loaded into the DRAM L1 and then "
+        "transferred. Lets a peer with a small registered L1 serve a larger "
+        "local store, at the cost of the load on the first lookup. L2 "
+        "adapters that are shared or remote, and other peers, are not used.",
+    )
+    group.add_argument(
         "--p2p-write-l1-usage-threshold",
         type=float,
         default=0.7,
@@ -836,6 +861,12 @@ def parse_args_to_p2p_config(
         load_timeout=getattr(args, "p2p_load_timeout", 30.0),
         transfer_engine=getattr(args, "p2p_transfer_engine", "nixl"),
         enable_write=getattr(args, "enable_p2p_write", False),
+        write_peers=tuple(
+            url.strip()
+            for url in (getattr(args, "p2p_write_peers", "") or "").split(",")
+            if url.strip()
+        ),
+        serve_local_l2=getattr(args, "p2p_serve_local_l2", False),
         store_timeout=getattr(args, "p2p_store_timeout", 30.0),
         write_l1_usage_threshold=getattr(args, "p2p_write_l1_usage_threshold", 0.7),
     )

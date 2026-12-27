@@ -799,6 +799,7 @@ class EngineDrivenTransferModule(DiscoverableModule, InstanceLivenessTarget):
                 resolve_obj_keys=resolve_obj_keys,
                 group_keys=group_keys,
                 group_first_chunk=group_first_chunk,
+                context=entry.metadata,
             )
         except Exception:
             if not whole:
