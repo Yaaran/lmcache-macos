@@ -672,6 +672,41 @@ def test_unacknowledged_lookup_is_a_miss_at_the_rpc_timeout():
         req_client.p2p_query_lookup_results.assert_not_called()
 
 
+def test_lookups_after_an_unacknowledged_one_miss_at_once_until_the_backoff_ends():
+    """An unreachable peer costs one RPC timeout per back-off period, not one
+    per lookup; after the back-off the peer is asked again, and an answer
+    ends the back-off."""
+    with (
+        patch.object(p2p_mod, "_LOOKUP_RPC_TIMEOUT_S", 0.05),
+        patch.object(p2p_mod, "_LOOKUP_UNANSWERED_BACKOFF_S", 0.3),
+        _adapter(lookup_timeout_s=30.0) as (adapter, req_client, *_),
+    ):
+        req_client.p2p_lookup_and_lock.return_value = _PendingFuture()
+        first = adapter.submit_lookup_and_lock_task([_key(0)], {0: _LAYOUT})
+        time.sleep(0.1)
+        assert adapter.query_lookup_and_lock_result(first).popcount() == 0
+        assert req_client.p2p_lookup_and_lock.call_count == 1
+
+        # In the back-off: a miss without asking the peer and without waiting.
+        second = adapter.submit_lookup_and_lock_task([_key(1)], {0: _LAYOUT})
+        assert _fd_ready(adapter.get_lookup_and_lock_event_fd())
+        bitmap = adapter.query_lookup_and_lock_result(second)
+        assert bitmap is not None and bitmap.popcount() == 0
+        assert req_client.p2p_lookup_and_lock.call_count == 1
+
+        # Back-off over: the peer is asked again, and its answer is used.
+        time.sleep(0.35)
+        addresses = [TransferChannelAddress(offset=100, size=10)]
+        req_client.p2p_lookup_and_lock.return_value = _FakeFuture(value=7)
+        req_client.p2p_query_lookup_results.return_value = _FakeFuture(value=addresses)
+        third = adapter.submit_lookup_and_lock_task([_key(2)], {0: _LAYOUT})
+        assert req_client.p2p_lookup_and_lock.call_count == 2
+        assert adapter.query_lookup_and_lock_result(third).test(0) is True
+        fourth = adapter.submit_lookup_and_lock_task([_key(3)], {0: _LAYOUT})
+        assert req_client.p2p_lookup_and_lock.call_count == 3
+        assert adapter.query_lookup_and_lock_result(fourth).test(0) is True
+
+
 def test_result_that_landed_before_the_deadline_poll_is_used():
     """A result already stored when the deadline passes is a hit, not a miss:
     the peer holds read locks for it that only the load/unlock path frees."""
@@ -821,6 +856,26 @@ def test_store_completes_immediately_without_leaking():
 
 # Store with writes enabled
 # ---------------------------------------------------------------------------
+
+
+def test_store_of_objects_with_different_layouts_is_refused():
+    """One reservation request carries one layout, so a batch that mixes
+    layouts (object groups of a multi-group model) must not reach the peer."""
+    objects = _store_objects(2)
+    objects[1].get_shapes.return_value = [torch.Size([1, 2, 3])]
+    with _adapter(write_enabled=True) as (
+        adapter,
+        req_client,
+        _tc_ctx,
+        tc_client,
+        _notifier,
+    ):
+        task_id = adapter.submit_store_task([_key(0), _key(1)], objects)
+
+        req_client.p2p_reserve_write.assert_not_called()
+        tc_client.submit_write.assert_not_called()
+        result = adapter.pop_completed_store_tasks()[task_id]
+        assert not result.is_successful()
 
 
 def test_store_writes_to_peer_and_succeeds_only_after_commit():

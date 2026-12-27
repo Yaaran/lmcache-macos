@@ -39,6 +39,7 @@ from lmcache.v1.distributed.l2_adapters.mock_l2_adapter import (
 from lmcache.v1.distributed.storage_controllers.store_controller import (
     StoreController,
     StoreListener,
+    _group_keys_by_shape,
 )
 from lmcache.v1.distributed.storage_controllers.store_policy import (
     BufferOnlyStorePolicy,
@@ -69,6 +70,25 @@ def make_object_key(chunk_id: int, kv_rank: int = 0) -> ObjectKey:
         model_name="test_model",
         kv_rank=kv_rank,
     )
+
+
+def test_keys_of_different_object_groups_are_stored_separately():
+    """The object groups of a multi-group model have their own layouts, so a
+    store batch (one layout per batch) must not mix them."""
+    group0 = [make_object_key(1), make_object_key(2)]
+    group1 = [
+        ObjectKey(
+            chunk_hash=key.chunk_hash,
+            model_name=key.model_name,
+            kv_rank=key.kv_rank,
+            object_group_id=1,
+        )
+        for key in group0
+    ]
+
+    batches = list(_group_keys_by_shape(group0 + group1).values())
+
+    assert sorted(batches, key=lambda b: b[0].object_group_id) == [group0, group1]
 
 
 def make_layout() -> MemoryLayoutDesc:

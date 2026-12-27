@@ -70,6 +70,10 @@ from lmcache.v1.transport.grpc.endpoint import parse_grpc_target
 logger = init_logger(__name__)
 
 _LOOKUP_RPC_TIMEOUT_S = 3.0
+# After a lookup the peer did not acknowledge in time, further lookups count
+# as misses at once for this long, so that an unreachable peer costs one RPC
+# timeout per back-off period and not one per lookup.
+_LOOKUP_UNANSWERED_BACKOFF_S = 10.0
 _PERIODIC_NOTIFIER_INTERVAL_MS = 5
 
 
@@ -280,6 +284,7 @@ class PeerL2AdapterBase(L2AdapterInterface):
         # Prefetch-loop-thread state (lookup / load).
         self._next_task_id: L2TaskId = 0
         self._lookup_tasks: dict[L2TaskId, _LookupTask] = {}
+        self._lookup_backoff_until = 0.0
         # Guards _lookup_tasks and _closed against lookup RPC completions,
         # which run on the gRPC channel's thread. Reentrant because RPCs are
         # sent under it, and a completion that is already there runs on the
@@ -388,6 +393,11 @@ class PeerL2AdapterBase(L2AdapterInterface):
             if self._closed:
                 task.failed = True
                 return task_id
+            if now < self._lookup_backoff_until:
+                # The peer did not answer a moment ago: a miss, reported now.
+                task.failed = True
+                self._lookup_efd.notify()
+                return task_id
             future = self._req_client.p2p_lookup_and_lock(keys, group_layout_descs)
             future.add_done_callback(lambda fut: self._on_lookup_ack(task_id, fut))
         return task_id
@@ -428,7 +438,23 @@ class PeerL2AdapterBase(L2AdapterInterface):
                 task.keys, task.addresses, task.started_at
             )
         if not task.failed:
-            logger.warning("P2P lookup task %d timed out; treating as a miss", task_id)
+            if task.remote_task_id is None:
+                with self._lookup_lock:
+                    self._lookup_backoff_until = (
+                        time.monotonic() + _LOOKUP_UNANSWERED_BACKOFF_S
+                    )
+                logger.warning(
+                    "P2P lookup task %d was not acknowledged by %s within %.0f s; "
+                    "treating as a miss, and lookups in the next %.0f s as well",
+                    task_id,
+                    self._config.peer_mq_server_url,
+                    _LOOKUP_RPC_TIMEOUT_S,
+                    _LOOKUP_UNANSWERED_BACKOFF_S,
+                )
+            else:
+                logger.warning(
+                    "P2P lookup task %d timed out; treating as a miss", task_id
+                )
         return Bitmap(len(task.keys))
 
     def submit_unlock(self, keys: list[ObjectKey]) -> None:
@@ -528,6 +554,7 @@ class PeerL2AdapterBase(L2AdapterInterface):
             task = self._lookup_tasks.get(task_id)
             if task is None or self._closed:
                 return
+            self._lookup_backoff_until = 0.0
             task.remote_task_id = remote_task_id
             task.query_in_flight = True
             self._submit_query(task_id, remote_task_id)
@@ -1021,6 +1048,20 @@ class P2PL2Adapter(PeerL2AdapterBase):
             layout_desc = MemoryLayoutDesc(
                 shapes=objects[0].get_shapes(), dtypes=objects[0].get_dtypes()
             )
+            # One reservation request carries one layout: a batch of mixed
+            # layouts would get buffers of the wrong size on the peer.
+            if any(
+                obj.get_shapes() != layout_desc.shapes
+                or obj.get_dtypes() != layout_desc.dtypes
+                for obj in objects[1:]
+            ):
+                logger.error(
+                    "P2P store of %d keys refused: the objects do not share "
+                    "one memory layout",
+                    len(keys),
+                )
+                self._completed_store_tasks[task_id] = L2StoreResult(False, 0)
+                return task_id
             reserve_future = self._req_client.p2p_reserve_write(keys, layout_desc)
             self._store_tasks[task_id] = _StoreTask(
                 keys=keys,
